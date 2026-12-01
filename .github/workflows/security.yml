@@ -37,6 +37,7 @@ jobs:
           EOL
 
       - name: Run Gitleaks
-        run: |
-          docker pull zricethezav/gitleaks:latest
-          docker run -v $(pwd):/path zricethezav/gitleaks:latest dir /path --verbose --config="/path/gitleaks.toml"
+        # Pinned by digest. Renovate updates the tag and the digest.
+        uses: docker://zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+        with:
+          args: dir . --verbose --redact --config=gitleaks.toml
