@@ -3,8 +3,9 @@ name: security-scan
 on:
   workflow_call:
 
+# Scan jobs get no secrets and no OIDC token. A compromised scanner image
+# then has only read access to the code that it already sees.
 permissions:
-  id-token: write # This is required for requesting the JWT
   contents: read # This is required for actions/checkout
 
 jobs:
