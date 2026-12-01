@@ -1,19 +1,32 @@
 name: security-scan
 
+# Callers grant:
+#   permissions:
+#     contents: read
+#     pull-requests: write # optional: PR comment with findings
+#
+# The scan jobs run third-party images and get only contents: read. They get
+# no secrets and no OIDC token, so a compromised image cannot steal them.
+# The report job runs no third-party code. It has no permissions key, so it
+# gets the caller's permissions. Without pull-requests: write it skips the
+# PR comment and writes only the job summary.
+#
+# Gitleaks fails the check. Semgrep and Trivy only report.
+
 on:
   workflow_call:
-
-permissions:
-  id-token: write # This is required for requesting the JWT
-  contents: read # This is required for actions/checkout
 
 jobs:
   gitleaks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Create Gitleaks config
         run: |
@@ -48,4 +61,249 @@ jobs:
         # Pinned by digest. Renovate updates the tag and the digest.
         uses: docker://zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
         with:
-          args: dir . --verbose --redact --config=gitleaks.toml
+          args: dir . --verbose --redact --config=gitleaks.toml --report-format=json --report-path=gitleaks.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-gitleaks
+          path: gitleaks.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          # The PR merge commit and its base, for the list of changed files
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: List changed files
+        if: github.event_name == 'pull_request'
+        run: git diff --name-only HEAD^1 HEAD > changed-files.txt
+
+      - name: Run Semgrep
+        # Pinned by digest. Renovate updates the tag and the digest.
+        uses: docker://semgrep/semgrep:1.186.0@sha256:6e1b04340e60e910fbb4ddbf3c857ab0918f064417ad5ac530014ccb3cf8c8f1
+        with:
+          args: semgrep scan --config p/default --metrics=off --json --output semgrep.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-semgrep
+          path: |
+            semgrep.json
+            changed-files.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  trivy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Use the image, never aquasecurity/trivy-action: its tags were
+      # replaced with malware in March 2026.
+      - name: Run Trivy IaC scan
+        # Pinned by digest. Renovate updates the tag and the digest.
+        uses: docker://aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        with:
+          args: config --quiet --format json --output trivy.json .
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-trivy
+          path: trivy.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    needs: [gitleaks, semgrep, trivy]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: scan-*
+          path: reports
+          merge-multiple: true
+
+      - name: Build report
+        id: build
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -I - << 'EOF'
+          import json, os
+
+          def load(name):
+              try:
+                  with open(f"reports/{name}") as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return None
+
+          def cell(text, limit=150):
+              text = " ".join(str(text).split()).replace("|", "\\|")
+              return text if len(text) <= limit else text[: limit - 3] + "..."
+
+          repo, sha = os.environ["REPO"], os.environ["SHA"]
+          is_pr = os.environ["EVENT"] == "pull_request"
+
+          def link(path, line):
+              return f"[{cell(path, 80)}:{line}](https://github.com/{repo}/blob/{sha}/{path}#L{line})"
+
+          changed = None
+          if is_pr and os.path.exists("reports/changed-files.txt"):
+              with open("reports/changed-files.txt") as f:
+                  changed = {l.strip() for l in f if l.strip()}
+
+          def in_scope(path):
+              return changed is None or path in changed
+
+          # Gitleaks: whole repo. --redact keeps secret values out of the report.
+          gl_raw = load("gitleaks.json")
+          gl_rows = [(x["File"], x["StartLine"], x["RuleID"]) for x in (gl_raw or [])]
+
+          # Semgrep: ERROR and WARNING. INFO is only counted.
+          sg = load("semgrep.json")
+          sg_all = (sg or {}).get("results", [])
+          sg_rank = {"ERROR": 0, "WARNING": 1}
+          sg_rows = sorted(
+              (
+                  (x["extra"]["severity"], x["check_id"].split(".")[-1], x["path"], x["start"]["line"], x["extra"]["message"])
+                  for x in sg_all
+                  if x["extra"]["severity"] in sg_rank
+              ),
+              key=lambda r: (sg_rank[r[0]], r[2], r[3]),
+          )
+
+          # Trivy: CRITICAL and HIGH. Lower severities are only counted.
+          tv = load("trivy.json")
+          tv_all = [
+              (m["Severity"], m["ID"], r["Target"], (m.get("CauseMetadata") or {}).get("StartLine") or 1, m["Title"])
+              for r in ((tv or {}).get("Results") or [])
+              for m in (r.get("Misconfigurations") or [])
+              if m.get("Status") == "FAIL"
+          ]
+          tv_rank = {"CRITICAL": 0, "HIGH": 1}
+          tv_rows = sorted((r for r in tv_all if r[0] in tv_rank), key=lambda r: (tv_rank[r[0]], r[2], r[3]))
+
+          def count(rows, key=0):
+              c = {}
+              for r in rows:
+                  c[r[key]] = c.get(r[key], 0) + 1
+              return ", ".join(f"{v} {k.lower()}" for k, v in c.items()) or "0"
+
+          def section(title, header, rows, fmt, limit=50):
+              out = [f"### {title}", ""]
+              if not rows:
+                  return out + ["No findings.", ""]
+              out += [header, "|" + "---|" * (header.count("|") - 1)]
+              out += [fmt(r) for r in rows[:limit]]
+              if len(rows) > limit:
+                  out.append(f"\n{len(rows) - limit} more in the [job summary]({os.environ['RUN_URL']}).")
+              return out + [""]
+
+          def gl_fmt(r):
+              return f"| {link(r[0], r[1])} | {cell(r[2])} |"
+
+          def sg_fmt(r):
+              return f"| {r[0].lower()} | {cell(r[1], 60)} | {link(r[2], r[3])} | {cell(r[4])} |"
+
+          def tv_fmt(r):
+              return f"| {r[0].lower()} | {r[1]} | {link(r[2], r[3])} | {cell(r[4])} |"
+
+          def build(scope_note, gl_r, sg_r, tv_r, limit):
+              missing = [n for n, d in (("Gitleaks", gl_raw), ("Semgrep", sg), ("Trivy", tv)) if d is None]
+              lines = [
+                  "<!-- security-scan -->",
+                  "## Security scan",
+                  "",
+                  scope_note,
+                  "",
+                  "| Tool | Findings |",
+                  "|---|---|",
+                  f"| Gitleaks (secrets) | {len(gl_r)} |",
+                  f"| Semgrep (code), error and warning | {count(sg_r)} |",
+                  f"| Trivy (IaC), critical and high | {count(tv_r)} |",
+                  "",
+              ]
+              if missing:
+                  lines += [f"No report from: {', '.join(missing)}. See the [workflow run]({os.environ['RUN_URL']}).", ""]
+              lines += section("Gitleaks", "| Location | Rule |", gl_r, gl_fmt, limit)
+              lines += section("Semgrep", "| Severity | Rule | Location | Message |", sg_r, sg_fmt, limit)
+              lines += section("Trivy", "| Severity | ID | Location | Title |", tv_r, tv_fmt, limit)
+              lines += [
+                  f"Gitleaks fails the check. Semgrep and Trivy only report. Full results: [workflow run]({os.environ['RUN_URL']}).",
+              ]
+              return "\n".join(lines) + "\n"
+
+          # Job summary: whole repo.
+          info = sum(1 for x in sg_all if x["extra"]["severity"] == "INFO")
+          low = len(tv_all) - len(tv_rows)
+          summary = build(
+              f"Whole repository. Not listed: {info} Semgrep info, {low} Trivy medium and low.",
+              gl_rows, sg_rows, tv_rows, 200,
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary)
+
+          # PR comment: only files that the PR changes. Gitleaks: whole repo.
+          sg_pr = [r for r in sg_rows if in_scope(r[2])]
+          tv_pr = [r for r in tv_rows if in_scope(r[2])]
+          comment = build(
+              "Semgrep and Trivy: only files that this PR changes. Gitleaks: whole repository.",
+              gl_rows, sg_pr, tv_pr, 50,
+          )
+          with open("comment.md", "w") as f:
+              f.write(comment)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"has_findings={'true' if (gl_rows or sg_pr or tv_pr) else 'false'}\n")
+          EOF
+
+      - name: Post PR comment
+        if: github.event_name == 'pull_request'
+        # Callers without pull-requests: write get only the job summary
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HAS_FINDINGS: ${{ steps.build.outputs.has_findings }}
+        run: |
+          # One sticky comment per PR. Update it on each run. Post a new one
+          # only when there are findings.
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- security-scan -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
+            echo "Updated comment $id"
+          elif [ "$HAS_FINDINGS" = "true" ]; then
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@comment.md > /dev/null
+            echo "Posted comment"
+          else
+            echo "No findings and no earlier comment"
+          fi
