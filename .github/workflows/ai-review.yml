@@ -131,7 +131,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: 26
 
       # Fetch all GitHub context in advance, so the agents need no gh, no bash
       # and no token. gh pr diff is the diff that GitHub shows, so the inline
