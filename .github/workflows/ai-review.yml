@@ -107,7 +107,7 @@ jobs:
 
       # The reviewers read files at the PR head. persist-credentials: false keeps
       # the token out of .git/config, where the read tool could reach it.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 1
@@ -115,7 +115,7 @@ jobs:
 
       # The PR cannot change the harness: it comes from this repository and is
       # moved out of the workspace.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: certible/.github
           ref: ${{ inputs.harness_ref }}
